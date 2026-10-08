@@ -38,7 +38,8 @@ for the feedback-loop description. What's different here:
 - New: --oracle-chain-source observed (default in subversion mode) — the
   price oracle's chain weight/fork depth and pool profitability use observed
   surviving blocks per camp instead of blocks_mined, so orphaned blocks earn
-  nothing (SurvivalAdjustedDifficulty, observed_price_inputs).
+  nothing (SurvivalAdjustedDifficulty, observed_price_inputs). By default
+  only blocks lost to the other camp's chain count (--survival-orphans).
 
 Original docstring (partition_miner_with_pools.py), still accurate for the
 economic-simulation portion of this file:
@@ -278,9 +279,11 @@ class KnotsMeshPilot(Commander):
         self._mined_by_node = {}
         self._alloc_timeline = {}
         self._mined_blocks = {'v27': [], 'v26': []}     # block hashes, mining order
+        self._mined_info = {}                           # block hash -> (camp, height)
         self._active_chain = {'v27': {}, 'v26': {}}     # height -> hash
         self.chain_state['survival'] = {
-            camp: {'mined': 0, 'surviving': 0, 'orphaned': 0, 'window_ratio': 1.0}
+            camp: {'mined': 0, 'surviving': 0, 'orphaned': 0, 'orphaned_by_fork': 0,
+                   'orphaned_stale': 0, 'counted_surviving': 0, 'window_ratio': 1.0}
             for camp in ('v27', 'v26')
         }
         for key in ('v27_surviving', 'v26_surviving', 'v27_survival_ratio', 'v26_survival_ratio'):
@@ -571,6 +574,12 @@ class KnotsMeshPilot(Commander):
                           help="Pool revenue under --oracle-chain-source=observed is scaled by "
                                "the fraction of a camp's last N mined blocks still in its active "
                                "chain (1.0 until 5 blocks mined). Default: 30.")
+        parser.add_argument('--survival-orphans', choices=['fork', 'all'], default='fork',
+                          help="Which orphaned blocks count against a camp under "
+                               "--oracle-chain-source=observed. 'fork' (default): only blocks "
+                               "displaced by the other camp's chain (the camp's nodes reorged onto "
+                               "it). 'all': every orphaned block, ordinary stale races included "
+                               "(the behavior before this option; knots_method_seeds used it).")
         parser.add_argument('--bundled-network-yaml', type=str, default='knots_mesh_pilot_network.yaml',
                           help='Filename (under scenarios/config/, loaded via pkgutil since '
                                '--network-yaml cannot resolve a path inside the .pyz archive '
@@ -1491,19 +1500,56 @@ class KnotsMeshPilot(Commander):
             block = node.getblockheader(block)['previousblockhash']
             h -= 1
 
+    def _note_mined(self, camp: str, miner, hashes):
+        """Record blocks the scenario mined: camp, and height (for _update_survival)."""
+        for h in hashes or []:
+            self._mined_blocks[camp].append(h)
+            try:
+                height = miner.getblockheader(h)['height']
+            except Exception:
+                height = None
+            self._mined_info[h] = (camp, height)
+
+    def _lost_to_fork(self, block: str, camp: str) -> bool:
+        """
+        An orphaned block counts against its camp only if the block that now
+        holds its height in the camp's active chain was mined by the other
+        camp (the camp's nodes reorged onto the other camp's chain). A block
+        lost to a same-camp competitor is an ordinary stale race, which
+        happens without any fork and costs the camp nothing as a whole.
+        """
+        height = self._mined_info.get(block, (None, None))[1]
+        if height is None:
+            return True
+        winner = self._active_chain[camp].get(height)
+        winner_camp = self._mined_info.get(winner, (None,))[0]
+        return winner_camp is not None and winner_camp != camp
+
     def _update_survival(self):
-        """Mined vs still-in-active-chain block counts per camp."""
+        """
+        Mined vs still-in-active-chain block counts per camp. Under
+        --survival-orphans=fork (default) only blocks lost to the other camp's
+        chain count as lost in the window ratio and chain weight; under 'all'
+        every orphaned block does (stale races included).
+        """
         window = max(1, self.options.survival_window)
+        count_all = self.options.survival_orphans == 'all'
         for camp in ('v27', 'v26'):
             active = set(self._active_chain[camp].values())
             mined = self._mined_blocks[camp]
-            surviving = sum(1 for b in mined if b in active)
+            lost = {b for b in mined if b not in active
+                    and (count_all or self._lost_to_fork(b, camp))}
+            orphaned = sum(1 for b in mined if b not in active)
+            by_fork = lost if not count_all else {b for b in lost if self._lost_to_fork(b, camp)}
             recent = mined[-window:]
-            ratio = (sum(1 for b in recent if b in active) / len(recent)) if len(recent) >= 5 else 1.0
+            ratio = (sum(1 for b in recent if b not in lost) / len(recent)) if len(recent) >= 5 else 1.0
             self.chain_state['survival'][camp] = {
                 'mined': len(mined),
-                'surviving': surviving,
-                'orphaned': len(mined) - surviving,
+                'surviving': len(mined) - orphaned,
+                'orphaned': orphaned,
+                'orphaned_by_fork': len(by_fork),
+                'orphaned_stale': orphaned - len(by_fork),
+                'counted_surviving': len(mined) - len(lost),
                 'window_ratio': ratio,
             }
 
@@ -1528,8 +1574,8 @@ class KnotsMeshPilot(Commander):
             ancestor = min(v27_h, v26_h)
         else:
             ancestor = self.options.start_height
-        s27 = self.chain_state['survival']['v27']['surviving']
-        s26 = self.chain_state['survival']['v26']['surviving']
+        s27 = self.chain_state['survival']['v27']['counted_surviving']
+        s26 = self.chain_state['survival']['v26']['counted_surviving']
         total = s27 + s26
         w27 = s27 / total if total else 0.5
         return v27_h, v26_h, ancestor, w27, 1.0 - w27
@@ -3335,9 +3381,11 @@ class KnotsMeshPilot(Commander):
             source = 'mined'
         self.oracle_chain_source = source
         self.chain_state['oracle_chain_source'] = source
+        self.chain_state['survival_orphans'] = self.options.survival_orphans
         self.log.info(f"  Oracle chain source: {source}"
                       + (f" (pool revenue scaled by survival over last {self.options.survival_window} "
-                         f"blocks per camp)" if source == 'observed' else ""))
+                         f"blocks per camp; orphans counted: {self.options.survival_orphans})"
+                         if source == 'observed' else ""))
         for camp, nodes in (('v27', self.v27_nodes), ('v26', self.v26_nodes)):
             self.chain_state['sample_nodes'][camp] = [
                 f"node-{n.index:04d}" for n in self._chain_state_sample(nodes)]
@@ -3634,7 +3682,7 @@ class KnotsMeshPilot(Commander):
                             miner_wallet = self._ensure_miner(miner)
                             address = miner_wallet.getnewaddress()
                             mined_hashes = self._mine_block(miner, fork_id, address)
-                            self._mined_blocks[fork_id].extend(mined_hashes or [])
+                            self._note_mined(fork_id, miner, mined_hashes)
                             self._record_mined(miner, mined_hashes)
 
                             # Asymmetric fork: push v27 blocks into the v26 island.
@@ -3719,7 +3767,7 @@ class KnotsMeshPilot(Commander):
                     miner_wallet = self._ensure_miner(miner)
                     address = miner_wallet.getnewaddress()
                     mined_hashes = self._mine_block(miner, partition, address)
-                    self._mined_blocks[partition].extend(mined_hashes or [])
+                    self._note_mined(partition, miner, mined_hashes)
                     self._record_mined(miner, mined_hashes)
 
                     # Asymmetric fork: push v27 blocks into the v26 island.
@@ -3813,7 +3861,8 @@ class KnotsMeshPilot(Commander):
             for camp, label in (('v27', 'Knots'), ('v26', 'Core')):
                 sv = cs['survival'][camp]
                 self.log.info(f"  {label} blocks: mined={sv['mined']} surviving={sv['surviving']} "
-                              f"orphaned={sv['orphaned']} (recent survival {sv['window_ratio']:.2f})")
+                              f"orphaned={sv['orphaned']} (by fork {sv['orphaned_by_fork']}, "
+                              f"stale {sv['orphaned_stale']}; recent survival {sv['window_ratio']:.2f})")
             self.log.info(f"  Oracle chain source: {self.oracle_chain_source}")
 
         # Fork reunion (before final summary so we can log it inline)

@@ -36,6 +36,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import yaml
 from datetime import datetime, timedelta
@@ -248,12 +249,11 @@ def inject_sweep_config(
                         scenario_econ.setdefault('user_defaults', {})['switching_cooldown'] = user_switching_cooldown
                     main_econ[scenario_id] = scenario_econ
 
-                # Write back
-                with open(main_pools_path, 'w') as f:
-                    yaml.dump(main_pools, f, default_flow_style=False, sort_keys=False)
-
-                with open(main_econ_path, 'w') as f:
-                    yaml.dump(main_econ, f, default_flow_style=False, sort_keys=False)
+                # Write back atomically: another runner may be bundling config/ right now
+                _atomic_write(main_pools_path,
+                              yaml.dump(main_pools, default_flow_style=False, sort_keys=False))
+                _atomic_write(main_econ_path,
+                              yaml.dump(main_econ, default_flow_style=False, sort_keys=False))
             finally:
                 fcntl.flock(lock_file, fcntl.LOCK_UN)
 
@@ -262,6 +262,24 @@ def inject_sweep_config(
     except Exception as e:
         print(f"  Error injecting config: {e}")
         return False
+
+
+def _atomic_write(dest: Path, text: str):
+    """
+    Replace dest in one step so a concurrent `warnet run` bundling config/
+    never reads a half-written file. The temp file sits outside config/
+    (scenarios_dir's parent, same filesystem) so it is never bundled.
+    """
+    dest = Path(dest)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent.parent.parent, prefix=".inject_")
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        os.replace(tmp, dest)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def inject_network_metadata(network_path: Path, scenarios_dir: Path,
@@ -276,7 +294,7 @@ def inject_network_metadata(network_path: Path, scenarios_dir: Path,
     """
     try:
         dest = scenarios_dir / "config" / filename
-        shutil.copy2(str(network_path), str(dest))
+        _atomic_write(dest, Path(network_path).read_text())
         return True
     except Exception as e:
         print(f"  Error injecting network metadata: {e}")
@@ -490,6 +508,52 @@ def wait_for_scenario_completion(duration: int, poll_interval: int = 10, dry_run
     return False, last_logs
 
 
+DEPLOY_LOCK = Path(__file__).resolve().parent / ".deploy.lock"
+DEPLOY_ATTEMPTS = 3
+STUCK_REASONS = {"ContainerCannotRun", "CrashLoopBackOff", "Error", "CreateContainerError",
+                 "ImagePullBackOff", "ErrImagePull", "RunContainerError"}
+
+
+def wait_for_tanks_ready(namespace: str, expected: int, timeout: int = 600) -> bool:
+    """
+    Wait until `expected` tank pods (node-*) are Ready. Returns False early if
+    any tank is stuck in a state it won't leave on its own (ContainerCannotRun
+    etc.), or on timeout.
+    """
+    deadline = time.time() + timeout
+    while True:
+        ready, stuck = 0, []
+        try:
+            out = subprocess.run(["kubectl", "get", "pods", "-n", namespace, "-o", "json"],
+                                 capture_output=True, text=True, timeout=30)
+            for pod in json.loads(out.stdout).get("items", []):
+                name = pod["metadata"]["name"]
+                if not name.startswith("node-"):
+                    continue
+                status = pod.get("status", {})
+                if any(c.get("type") == "Ready" and c.get("status") == "True"
+                       for c in status.get("conditions", [])):
+                    ready += 1
+                for cs in status.get("containerStatuses", []):
+                    state = cs.get("state", {})
+                    reason = (state.get("waiting") or state.get("terminated") or {}).get("reason")
+                    if reason in STUCK_REASONS:
+                        stuck.append(f"{name}:{reason}")
+        except Exception as e:
+            print(f"  Warning: could not read pod status: {e}")
+
+        if stuck:
+            print(f"  Tanks stuck: {stuck[:10]}")
+            return False
+        if ready >= expected:
+            print(f"  All {ready} tanks Ready")
+            return True
+        if time.time() >= deadline:
+            print(f"  Only {ready}/{expected} tanks Ready after {timeout}s")
+            return False
+        time.sleep(10)
+
+
 def deploy_network(network_path: Path, startup_wait: int = 45, dry_run: bool = False, namespace: str = "default") -> bool:
     """Deploy a warnet network and wait for nodes to start"""
     if dry_run:
@@ -635,14 +699,32 @@ def run_scenario(
         if not inject_network_metadata(network_path, scenarios_dir, metadata_file):
             print(f"  Warning: Could not inject network metadata, economic_split may be wrong")
 
-    # Step 1: Stop any running network
-    print(f"  Stopping previous network...")
-    stop_warnet(dry_run, cooldown, namespace=namespace)
+    # Steps 1-2: stop the previous network, deploy the new one, and wait until
+    # every tank is Ready. One runner deploys at a time: when several namespaces
+    # redeploy at once (equal-length runs line up), container creation times out
+    # in systemd and tanks are left in ContainerCannotRun for good, so a run
+    # would start with nodes missing. A deploy whose tanks don't all come up is
+    # torn down and retried.
+    expected_tanks = len((yaml.safe_load(open(network_path)) or {}).get('nodes', []))
+    with open(DEPLOY_LOCK, 'w') as lock_file:
+        if not dry_run:
+            print(f"  Waiting for deploy lock...")
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            for attempt in range(1, DEPLOY_ATTEMPTS + 1):
+                print(f"  Stopping previous network...")
+                stop_warnet(dry_run, cooldown, namespace=namespace)
 
-    # Step 2: Deploy the new network
-    print(f"  Deploying network...")
-    if not deploy_network(network_path, startup_wait, dry_run, namespace=namespace):
-        return False
+                print(f"  Deploying network (attempt {attempt}/{DEPLOY_ATTEMPTS})...")
+                if (deploy_network(network_path, startup_wait, dry_run, namespace=namespace)
+                        and (dry_run or wait_for_tanks_ready(namespace, expected_tanks))):
+                    break
+            else:
+                print(f"  Error: tanks not all Ready after {DEPLOY_ATTEMPTS} deploy attempts")
+                return False
+        finally:
+            if not dry_run:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
 
     # Step 3: Run the scenario
     # Note: We don't pass --pool-config/--economic-config because the scenario

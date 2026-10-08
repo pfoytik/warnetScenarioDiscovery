@@ -965,8 +965,61 @@ class KnotsMeshPilot(Commander):
         self._wait_for_peers()
         wallet = self._ensure_miner(funding_node)
         addr = wallet.getnewaddress()
-        self.generatetoaddress(funding_node, 101, addr, sync_fun=self.sync_all)
+        self.generatetoaddress(funding_node, 101, addr, sync_fun=self._sync_initial_blocks)
         self.log.info(f"  Mined 101 blocks, height now {funding_node.getblockcount()}")
+
+    def _sync_initial_blocks(self, timeout=900):
+        """
+        Every node having a peer doesn't mean the graph is connected: the
+        topology is close to a chain, and under parallel load a single addnode
+        link sometimes never comes up, cutting off a whole group of nodes.
+        While the sync stalls, nodes behind the best tip retry their configured
+        links that aren't up (addnode onetry); no new links are added.
+        """
+        deadline = time() + timeout
+        while True:
+            try:
+                self.sync_blocks(timeout=60)
+                return
+            except AssertionError:
+                if time() >= deadline:
+                    raise
+            heights = [n.getblockcount() for n in self.nodes]
+            best = max(heights)
+            for n, height in zip(self.nodes, heights):
+                if height == best:
+                    continue
+                down = [a['addednode'] for a in n.getaddednodeinfo() if not a.get('connected')]
+                self.log.warning(f"  [startup] node-{n.index:04d} behind "
+                                 f"(height {height} < {best}, {len(n.getpeerinfo())} peers); "
+                                 f"retrying links: {down}")
+                for peer in down:
+                    try:
+                        n.addnode(peer, 'onetry')
+                    except Exception as e:
+                        self.log.warning(f"  [startup] addnode {peer} onetry from node-{n.index:04d}: {e}")
+
+    def _wait_for_rpc(self, timeout=900):
+        """
+        Wait until every node answers RPC. The runner starts the commander once
+        all tank pods exist, not once they are ready; when many namespaces
+        redeploy at once, pod sandbox creation can lag minutes (systemd scope
+        timeouts), and until a tank is ready its service name doesn't resolve.
+        """
+        deadline = time() + timeout
+        while True:
+            down = []
+            for n in self.nodes:
+                try:
+                    n.getblockcount()
+                except Exception as e:
+                    down.append((n.index, type(e).__name__))
+            if not down:
+                return
+            if time() >= deadline:
+                raise AssertionError(f"nodes still not answering RPC after {timeout}s: {down}")
+            self.log.warning(f"  [startup] waiting for RPC on {len(down)} node(s): {down[:10]}")
+            sleep(15)
 
     def _wait_for_peers(self, timeout=600):
         """
@@ -3159,6 +3212,10 @@ class KnotsMeshPilot(Commander):
             self.log.info(f"  Target interval: {self.options.interval}s, Retarget every {self.options.retarget_interval} blocks")
             self.log.info(f"  Tick interval: {self.tick_interval}s, Min difficulty: {self.options.min_difficulty}")
             self.log.info(f"  EDA: {'enabled' if self.options.enable_eda else 'disabled'}")
+
+        # Every node must answer RPC before classification, or it is silently
+        # left out of both camps.
+        self._wait_for_rpc()
 
         # Partition nodes. --node-classification default 'subversion' (Knots
         # vs Core detection); 'tag' reproduces the original numeric-tag

@@ -688,12 +688,10 @@ def run_scenario(
 
     # Step 0c: Inject per-scenario network metadata so economic_split image tags
     # are bundled into the pod (overrides the static network_metadata.yaml default)
-    # Legacy reads the fixed network_metadata.yaml, so concurrent legacy runners
-    # sharing a checkout can overwrite each other's copy between injection and
-    # `warnet run`. knots_mesh_pilot.py takes --bundled-network-yaml, so the
-    # real-fork methods get a file per scenario and method, safe in parallel.
-    metadata_file = ("network_metadata.yaml" if method == "legacy"
-                     else f"network_metadata__{scenario_id}__{method}.yaml")
+    # One file per scenario and method, passed via --bundled-network-yaml (both
+    # scenario scripts take it), so concurrent runners in one checkout never
+    # overwrite each other's copy between injection and `warnet run`.
+    metadata_file = f"network_metadata__{scenario_id}__{method}.yaml"
     print(f"  Injecting network metadata ({metadata_file})...")
     if not dry_run:
         if not inject_network_metadata(network_path, scenarios_dir, metadata_file):
@@ -769,12 +767,11 @@ def run_scenario(
         cmd.append(f"--cost-floor-margin-buffer={cost_floor_margin_buffer}")
     if max_price_divergence is not None:
         cmd.append(f"--max-price-divergence={max_price_divergence}")
+    cmd.append(f"--bundled-network-yaml={metadata_file}")
     if method == "legacy":
         if v26_acceptance_probability > 0.0:
             cmd.append(f"--v26-acceptance-probability={v26_acceptance_probability}")
     else:
-        # The injected network_metadata.yaml is the converted network.
-        cmd.append(f"--bundled-network-yaml={metadata_file}")
         cmd.append(f"--violation-rate={violation_rate}")
         if method == "inplace":
             cmd.append("--inplace-switching")

@@ -1,0 +1,57 @@
+name: knots_threshold_eline
+description: |
+  Knots Threshold E-line: where does the fork stop resolving cleanly, under
+  the old (legacy) and new (real-fork) methods?
+
+  PURPOSE: the prior studies (all legacy method) located the economic
+  threshold at 2016-block retarget, full network: F13 transition zone
+  ~0.563, F12 PRIM v27 box economic_split >= 0.665, F7 ESP flip between
+  0.70 (v26) and 0.78 (v27), F8 economic override by 0.82. knots_method_seeds
+  showed that at E=0.55 the real fork resolves differently (7/20 seeds
+  converge on Knots through Core wipe-outs; legacy never does), so this
+  re-tests the threshold line with both methods.
+
+  DESIGN: economic_split at every level the full network can build (custody
+  share 30.1/62.2/70.2/76.2/80.8%; 0.55 = 50.1% is knots_method_seeds, same
+  seeds 1001-1006) x 6 seeds = 30 scenarios, each run under
+    1. legacy                  (prior method)
+    2. realfork                (observed-chain oracle, --survival-orphans fork)
+  = 60 runs. Everything else as knots_method_seeds (C=0.30, vr=1.0,
+  fork_links=5, configs/knots_method_pilot_run.yaml).
+
+  WHAT TO COMPARE per E and method: share of seeds per outcome under the
+  prior label (final v27 hashrate share >0.65 v27_dominant, <0.35
+  v26_dominant, else contested) and, for the real fork, chain-level
+  resolution (camps converged vs still diverged); time of first forced pool
+  switch; final economic weight; Core wipe-outs before the first decision.
+
+type: grid
+network: full
+n_scenarios: 30
+
+grid:
+  economic_split: [0.35, 0.62, 0.70, 0.78, 0.82]
+  random_seed:    [1001, 1002, 1003, 1004, 1005, 1006]
+
+fixed:
+  violation_rate: 1.00   # strict; the pilot found the rate only sets time to first violation
+  # chainsplit_persistence fixed values, C at its maximum-pain point
+  hashrate_split: 0.25
+  pool_committed_split: 0.30
+  pool_neutral_pct: 30.0
+  pool_profitability_threshold: 0.16
+  pool_ideology_strength: 0.51
+  pool_max_loss_pct: 0.26
+  econ_ideology_strength: 0.40
+  econ_switching_threshold: 0.10
+  econ_inertia: 0.05
+  user_ideology_strength: 0.49
+  user_switching_threshold: 0.12
+  user_nodes_per_partition: 6
+  economic_nodes_per_partition: 2
+  transaction_velocity: 0.5
+  solo_miner_hashrate: 0.085
+  # real-fork topology (ignored by legacy)
+  fork_links: 5
+  link_seed: 0
+  fork_heal_exit: false

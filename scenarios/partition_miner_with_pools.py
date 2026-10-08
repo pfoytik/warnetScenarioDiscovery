@@ -219,6 +219,11 @@ class PartitionMinerWithPools(Commander):
                           help='Initial v27 hashrate (if not using pools)')
 
         # Network configuration
+        parser.add_argument('--bundled-network-yaml', type=str, default='network_metadata.yaml',
+                          help='File under scenarios/config/ (bundled into the archive) to load '
+                               'network metadata from when --network-yaml is not set. Sweeps '
+                               'pass a per-scenario file so parallel runners never share one. '
+                               'Default: network_metadata.yaml')
         parser.add_argument('--network-yaml', type=str, default=None,
                           help='Path to network.yaml file with node metadata')
 
@@ -348,10 +353,11 @@ class PartitionMinerWithPools(Commander):
         if network_config is None:
             try:
                 import pkgutil
-                bundled_data = pkgutil.get_data('config', 'network_metadata.yaml')
+                bundled_name = self.options.bundled_network_yaml
+                bundled_data = pkgutil.get_data('config', bundled_name)
                 if bundled_data:
                     network_config = yaml.safe_load(bundled_data.decode('utf-8'))
-                    self.log.info("Loading network metadata from bundled config")
+                    self.log.info(f"Loading network metadata from bundled config: {bundled_name}")
             except Exception as e:
                 self.log.debug(f"No bundled network metadata: {e}")
 

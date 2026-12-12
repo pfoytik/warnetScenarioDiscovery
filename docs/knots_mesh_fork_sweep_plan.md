@@ -247,7 +247,10 @@ Findings along the way:
   all 3 methods, and `helm template` of converted lite-network nodes for both
   styles.
 
-## Method pilot (2026-09-26): ready to run
+## Method pilot (2026-09-26): run complete
+**Results** for this pilot and the follow-ups (`knots_method_seeds`,
+`knots_threshold_eline`) are in `docs/knots_method_results.md`.
+
 Spec `tools/sweep/specs/knots_method_pilot.yaml`: 3 violation rates × 2 seeds
 on the full network, at E=0.55 and C=0.30. It runs under 4 methods (legacy,
 realfork with mined oracles, realfork, inplace), 24 runs in all. Inputs were
